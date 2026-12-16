@@ -1,5 +1,6 @@
+"""Datos públicos de Binance spot (no necesita API key)."""
+import threading
 import time
-from datetime import datetime
 from typing import List
 
 import requests
@@ -7,50 +8,60 @@ import requests
 import config
 from strategy import Candle
 
-_session = requests.Session()
+_local = threading.local()
 _working_url = None
 
 
-def _get(path: str, params: dict):
+class BinanceError(RuntimeError):
+    def __init__(self, status, msg):
+        super().__init__(f"Binance: {msg}")
+        self.status = status
+
+
+def _get(path: str, params: dict = None):
     """Prueba cada URL de Binance hasta que una responda (evita bloqueos 451)."""
     global _working_url
+    if not hasattr(_local, "session"):
+        _local.session = requests.Session()
     urls = [_working_url] if _working_url else []
     urls += [u for u in config.BINANCE_URLS if u != _working_url]
-    last_err = None
+    status, last_err = None, None
     for base in urls:
+        status = None
         try:
-            r = _session.get(base + path, params=params, timeout=15)
-            if r.status_code in (418, 429):
-                time.sleep(5)
+            r = _local.session.get(base + path, params=params, timeout=5)
+            status = r.status_code
+            if status in (400, 418, 429):
+                last_err = f"HTTP {status}"
+                break  # otra URL no lo arregla (y en 418/429 empeora el bloqueo)
             r.raise_for_status()
+            data = r.json()
             _working_url = base
-            return r.json()
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            continue
-    raise RuntimeError(f"Binance no responde: {last_err}")
+            return data
+        except (requests.RequestException, ValueError) as e:
+            last_err = f"HTTP {status}" if status else e
+    raise BinanceError(status, last_err)
 
 
-def get_candles_since(symbol: str, start_utc: datetime) -> List[Candle]:
-    """Velas de 1m cerradas desde el ancla hasta ahora (pagina de 1000 en 1000)."""
-    start_ms = int(start_utc.timestamp() * 1000)
+def get_prices() -> dict:
+    """Último precio de cada par: {"BTCUSDT": 67000.0, ...}."""
+    return {t["symbol"]: float(t["price"]) for t in _get("/api/v3/ticker/price")}
+
+
+def get_candles(symbol: str, since_ms: int) -> List[Candle]:
+    """Velas de 1m CERRADAS desde since_ms. `symbol` en formato BingX (BTC-USDT)."""
+    pair = symbol.replace("-", "")
     now_ms = int(time.time() * 1000)
     out: List[Candle] = []
-
     while True:
         rows = _get(
             "/api/v3/klines",
-            {"symbol": symbol, "interval": config.INTERVAL, "startTime": start_ms, "limit": 1000},
+            {"symbol": pair, "interval": config.INTERVAL, "startTime": since_ms, "limit": 1000},
         )
-        if not rows:
-            break
         for r in rows:
-            if int(r[6]) > now_ms:  # vela aún abierta -> se ignora
-                continue
-            out.append(
-                Candle(int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]), int(r[6]))
-            )
+            if int(r[6]) < now_ms:  # vela aún abierta -> se ignora
+                out.append(Candle(int(r[0]), float(r[1]), float(r[2]), float(r[3]),
+                                  float(r[4]), float(r[5]), int(r[6])))
         if len(rows) < 1000:
-            break
-        start_ms = int(rows[-1][0]) + 1
-    return out
+            return out
+        since_ms = int(rows[-1][0]) + 1
